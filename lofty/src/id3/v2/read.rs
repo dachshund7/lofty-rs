@@ -7,7 +7,41 @@ use crate::id3::v2::util::synchsafe::UnsynchronizedStream;
 use crate::id3::v2::{Frame, FrameId, FrameList, Id3v2TagFlags, Id3v2Version, TimestampFrame};
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::io::Read;
+
+/// The deepest that frame lists can nest
+///
+/// Chapter (`CHAP`) and table of contents (`CTOC`) frames hold frames of their own, which are read
+/// through [`read_all_frames_into_list`] again. Each level takes another stretch of the stack, so
+/// a small tag of deeply nested chapters could otherwise overflow it, which aborts the process.
+const MAX_FRAME_LIST_DEPTH: u8 = 16;
+
+thread_local! {
+	static FRAME_LIST_DEPTH: Cell<u8> = const { Cell::new(0) };
+}
+
+/// Counts a frame list being read on this thread, until it's dropped
+struct FrameListDepth;
+
+impl FrameListDepth {
+	fn enter() -> Option<Self> {
+		FRAME_LIST_DEPTH.with(|depth| {
+			if depth.get() >= MAX_FRAME_LIST_DEPTH {
+				return None;
+			}
+
+			depth.set(depth.get() + 1);
+			Some(Self)
+		})
+	}
+}
+
+impl Drop for FrameListDepth {
+	fn drop(&mut self) {
+		FRAME_LIST_DEPTH.with(|depth| depth.set(depth.get() - 1));
+	}
+}
 
 pub(crate) fn parse_id3v2<R>(
 	bytes: &mut R,
@@ -169,6 +203,13 @@ pub(super) fn read_all_frames_into_list(
 	flags: Id3v2TagFlags,
 	parse_options: ParseOptions,
 ) -> Result<FrameList<'static>, FrameParseError> {
+	let Some(_depth) = FrameListDepth::enter() else {
+		return Err(FrameParseError::message(
+			None,
+			format!("frames are nested more than {MAX_FRAME_LIST_DEPTH} levels deep"),
+		));
+	};
+
 	let mut list = FrameList::default();
 
 	loop {
@@ -260,5 +301,63 @@ mod tests {
 		);
 		assert_eq!(id3v2.track(), Some(1));
 		assert_eq!(id3v2.genre().as_deref(), Some("Classical"));
+	}
+
+	/// An ID3v2.4 tag holding a chapter, which holds a chapter, and so on, `levels` deep
+	fn nested_chapters(levels: usize) -> Vec<u8> {
+		fn synchsafe(size: usize) -> [u8; 4] {
+			let size = u32::try_from(size).unwrap();
+			[size >> 21, size >> 14, size >> 7, size].map(|byte| (byte & 0x7F) as u8)
+		}
+
+		let mut frames = Vec::new();
+		for _ in 0..levels {
+			// The element ID, then the start and end times and offsets, then the frames inside
+			let mut content = b"chp\0".to_vec();
+			content.extend([0; 16]);
+			content.append(&mut frames);
+
+			frames = b"CHAP".to_vec();
+			frames.extend(synchsafe(content.len()));
+			frames.extend([0, 0]);
+			frames.extend(content);
+		}
+
+		let mut tag = b"ID3\x04\x00\x00".to_vec();
+		tag.extend(synchsafe(frames.len()));
+		tag.extend(frames);
+		tag
+	}
+
+	#[test_log::test]
+	fn deeply_nested_chapters() {
+		use crate::config::ParsingMode;
+		use crate::id3::v2::header::Id3v2Header;
+
+		use std::io::Cursor;
+
+		let parse = |levels, parsing_mode| {
+			let options = ParseOptions::new().parsing_mode(parsing_mode);
+			let mut reader = Cursor::new(nested_chapters(levels));
+			let header = Id3v2Header::parse(&mut reader, options).unwrap();
+			parse_id3v2(&mut reader, header, options)
+		};
+
+		// The tag's own frames are the first level, so the deepest chapter's frames are one more
+		let max_chapters = usize::from(super::MAX_FRAME_LIST_DEPTH) - 1;
+		assert!(parse(max_chapters, ParsingMode::Strict).is_ok());
+		assert!(parse(max_chapters + 1, ParsingMode::Strict).is_err());
+
+		// Deep enough to overflow the stack without the limit
+		for parsing_mode in [
+			ParsingMode::Strict,
+			ParsingMode::BestAttempt,
+			ParsingMode::Relaxed,
+		] {
+			assert!(parse(1000, parsing_mode).is_err());
+		}
+
+		// The levels of a failed read are no longer counted
+		assert!(parse(max_chapters, ParsingMode::Strict).is_ok());
 	}
 }
