@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **ID3v2**: Chapter (`CHAP`) and table of contents (`CTOC`) frames nested more than 15 deep are now an error,
+  rather than overflowing the stack
+
 ## [0.25.5] - 2026-10-25
 
 ### Added
