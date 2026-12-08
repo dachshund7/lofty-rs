@@ -1,3 +1,4 @@
+use super::frame::list::FrameListBuilder;
 use super::frame::read::ParsedFrame;
 use super::header::Id3v2Header;
 use super::tag::Id3v2Tag;
@@ -181,6 +182,47 @@ fn construct_tdrc_from_v3(
 	Ok(())
 }
 
+/// The ID3v2 tags of a file that has more than one, merged into the first
+///
+/// Duplicate tags have their frames appended to the first, as
+/// [`FrameList::insert`] would (<https://github.com/Serial-ATA/lofty-rs/issues/87>).
+/// Inserting them into the tag one at a time would take time quadratic in
+/// their number, so they go through one indexed builder for all the tags.
+#[derive(Default)]
+pub(crate) struct MergedTags {
+	first: Option<Id3v2Tag>,
+	frames: Option<FrameListBuilder<'static>>,
+}
+
+impl MergedTags {
+	pub(crate) fn add(&mut self, tag: Id3v2Tag) {
+		let Some(first) = self.first.as_mut() else {
+			self.first = Some(tag);
+			return;
+		};
+		let frames = self.frames.get_or_insert_with(|| {
+			log::warn!("Duplicate ID3v2 tag found, appending frames to previous tag");
+			FrameListBuilder::from_list(std::mem::take(&mut first.frames))
+		});
+		for frame in tag.frames {
+			drop(frames.insert(frame));
+		}
+	}
+
+	/// Whether a tag has been added
+	pub(crate) fn has_first(&self) -> bool {
+		self.first.is_some()
+	}
+
+	pub(crate) fn finish(self) -> Option<Id3v2Tag> {
+		let mut tag = self.first?;
+		if let Some(frames) = self.frames {
+			tag.frames = frames.build();
+		}
+		Some(tag)
+	}
+}
+
 pub(super) fn read_all_frames_into_tag<R>(
 	reader: &mut R,
 	header: Id3v2Header,
@@ -210,7 +252,8 @@ pub(super) fn read_all_frames_into_list(
 		));
 	};
 
-	let mut list = FrameList::default();
+	// Built with an index, as a crafted tag can hold many distinct frames
+	let mut list = FrameListBuilder::new();
 
 	loop {
 		match ParsedFrame::read(reader, version, flags, parse_options)? {
@@ -244,7 +287,7 @@ pub(super) fn read_all_frames_into_list(
 		}
 	}
 
-	Ok(list)
+	Ok(list.build())
 }
 
 #[cfg(test)]
@@ -359,5 +402,101 @@ mod tests {
 
 		// The levels of a failed read are no longer counted
 		assert!(parse(max_chapters, ParsingMode::Strict).is_ok());
+	}
+
+	/// An ID3v2.4 tag of `count` TXXX frames, each with a description of its own
+	fn distinct_user_texts(count: usize) -> Vec<u8> {
+		fn synchsafe(size: usize) -> [u8; 4] {
+			let size = u32::try_from(size).unwrap();
+			[size >> 21, size >> 14, size >> 7, size].map(|byte| (byte & 0x7F) as u8)
+		}
+
+		let mut frames = Vec::new();
+		for n in 0..count {
+			// Latin-1, the description, then the value
+			let content = format!("\0d{n}\0v");
+			frames.extend(b"TXXX");
+			frames.extend(synchsafe(content.len()));
+			frames.extend([0, 0]);
+			frames.extend(content.bytes());
+		}
+
+		let mut tag = b"ID3\x04\x00\x00".to_vec();
+		tag.extend(synchsafe(frames.len()));
+		tag.extend(frames);
+		tag
+	}
+
+	// Each frame read was compared with all the frames before it, so that a
+	// tag of a few megabytes of distinct frames took minutes to read
+	#[test_log::test]
+	fn many_distinct_frames_read_in_linear_time() {
+		use crate::id3::v2::header::Id3v2Header;
+
+		use std::io::Cursor;
+		use std::time::{Duration, Instant};
+
+		const COUNT: usize = 100_000;
+
+		let options = ParseOptions::new();
+		let mut reader = Cursor::new(distinct_user_texts(COUNT));
+		let start = Instant::now();
+		let header = Id3v2Header::parse(&mut reader, options).unwrap();
+		let tag = parse_id3v2(&mut reader, header, options).unwrap();
+		assert_eq!(tag.len(), COUNT);
+		// Well under a second, where comparing each frame with the others
+		// takes minutes
+		assert!(
+			start.elapsed() < Duration::from_secs(20),
+			"{:?}",
+			start.elapsed()
+		);
+	}
+
+	#[test_log::test]
+	fn merged_tags_insert_the_later_frames_into_the_first_tag() {
+		use super::MergedTags;
+		use crate::id3::v2::Id3v2Tag;
+		use crate::prelude::*;
+
+		use std::time::{Duration, Instant};
+
+		let tag = |title: &str, user_text: Option<(&str, &str)>| {
+			let mut tag = Id3v2Tag::new();
+			tag.set_title(title.to_string());
+			if let Some((description, content)) = user_text {
+				let _ = tag.insert_user_text(description.to_string(), content.to_string());
+			}
+			tag
+		};
+
+		assert!(MergedTags::default().finish().is_none());
+
+		let mut merged = MergedTags::default();
+		merged.add(tag("First", Some(("a", "1"))));
+		assert!(merged.has_first());
+		merged.add(tag("Second", Some(("b", "2"))));
+		merged.add(tag("Third", Some(("a", "3"))));
+		let merged = merged.finish().unwrap();
+		assert_eq!(merged.title().as_deref(), Some("Third"));
+		assert_eq!(merged.get_user_text("a"), Some("3"));
+		assert_eq!(merged.get_user_text("b"), Some("2"));
+		assert_eq!(merged.len(), 3);
+
+		// A file of many tags, each of a frame of its own
+		const COUNT: usize = 100_000;
+		let start = Instant::now();
+		let mut merged = MergedTags::default();
+		for n in 0..COUNT {
+			let mut tag = Id3v2Tag::new();
+			let _ = tag.insert_user_text(format!("d{n}"), String::from("v"));
+			merged.add(tag);
+		}
+		assert_eq!(merged.finish().unwrap().len(), COUNT);
+		assert!(
+			start.elapsed() < Duration::from_secs(20),
+			"{:?}",
+			start.elapsed()
+		);
 	}
 }

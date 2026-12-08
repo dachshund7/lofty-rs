@@ -3,7 +3,7 @@ use super::properties::AiffProperties;
 use super::tag::{AiffTextChunks, Comment};
 use crate::config::{ParseOptions, ParsingMode};
 use crate::error::{NotEnoughDataError, TagParseError, UnknownFormatError};
-use crate::id3::v2::tag::Id3v2Tag;
+use crate::id3::v2::read::MergedTags;
 use crate::iff::aiff::error::AiffParseError;
 use crate::iff::aiff::tag::error::AiffTextChunksParseError;
 use crate::iff::chunk::{Chunk, Chunks32};
@@ -69,7 +69,7 @@ where
 	let mut annotations = Vec::new();
 	let mut comments = Vec::new();
 
-	let mut id3v2_tag: Option<Id3v2Tag> = None;
+	let mut id3v2_tags = MergedTags::default();
 
 	let mut chunks = Chunks32::<_, BigEndian>::new(data, file_len);
 	while let Some(mut chunk) = chunks.next(parse_options.parsing_mode)? {
@@ -81,17 +81,7 @@ where
 				else {
 					continue;
 				};
-				if let Some(existing_tag) = id3v2_tag.as_mut() {
-					log::warn!("Duplicate ID3v2 tag found, appending frames to previous tag");
-
-					// https://github.com/Serial-ATA/lofty-rs/issues/87
-					// Duplicate tags should have their frames appended to the previous
-					for frame in tag.frames {
-						existing_tag.insert(frame);
-					}
-					continue;
-				}
-				id3v2_tag = Some(tag);
+				id3v2_tags.add(tag);
 			},
 			b"COMM" if parse_options.read_properties && comm.is_none() => {
 				if chunk.size() < 18 {
@@ -191,7 +181,7 @@ where
 			} => None,
 			_ => Some(text_chunks),
 		},
-		id3v2_tag,
+		id3v2_tag: id3v2_tags.finish(),
 	})
 }
 

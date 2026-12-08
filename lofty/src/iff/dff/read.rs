@@ -1,6 +1,6 @@
 use crate::config::{ParseOptions, ParsingMode};
 use crate::error::{TagParseError, UnknownFormatError};
-use crate::id3::v2::Id3v2Tag;
+use crate::id3::v2::read::MergedTags;
 use crate::iff::chunk::{Chunk, Chunks64};
 use crate::iff::dff::error::DffParseError;
 use crate::iff::dff::properties::{
@@ -48,7 +48,7 @@ where
 	let file_len = reader.stream_len_hack()?.saturating_sub(16);
 
 	let mut text_chunks = DffTextChunks::default();
-	let mut id3v2_tag: Option<Id3v2Tag> = None;
+	let mut id3v2_tags = MergedTags::default();
 	let mut properties = DffProperties::default();
 	let mut audio_data_info = None;
 
@@ -76,17 +76,7 @@ where
 				else {
 					continue;
 				};
-				if let Some(existing_tag) = id3v2_tag.as_mut() {
-					log::warn!("Duplicate ID3v2 tag found, appending frames to previous tag");
-
-					// https://github.com/Serial-ATA/lofty-rs/issues/87
-					// Duplicate tags should have their frames appended to the previous
-					for frame in tag.frames {
-						existing_tag.insert(frame);
-					}
-					continue;
-				}
-				id3v2_tag = Some(tag);
+				id3v2_tags.add(tag);
 			},
 
 			// These chunks are expected to appear at most once per file,
@@ -116,7 +106,7 @@ where
 
 	Ok(DffFile {
 		text_chunks_tag: (!text_chunks.is_empty()).then_some(text_chunks),
-		id3v2_tag,
+		id3v2_tag: id3v2_tags.finish(),
 		properties,
 	})
 }

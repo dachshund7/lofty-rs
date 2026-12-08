@@ -3,7 +3,7 @@ use super::properties::WavProperties;
 use super::tag::RiffInfoList;
 use crate::config::ParseOptions;
 use crate::error::{NotEnoughDataError, TagParseError, UnknownFormatError};
-use crate::id3::v2::tag::Id3v2Tag;
+use crate::id3::v2::read::MergedTags;
 use crate::iff::chunk::Chunks32;
 use crate::iff::error::ChunkParseError;
 use crate::iff::wav::error::WavParseError;
@@ -49,7 +49,7 @@ where
 	let mut fmt = Vec::new();
 
 	let mut riff_info = RiffInfoList::default();
-	let mut id3v2_tag: Option<Id3v2Tag> = None;
+	let mut id3v2_tags = MergedTags::default();
 
 	let mut chunks = Chunks32::<_, LittleEndian>::new(data, file_len);
 	while let Some(mut chunk) = chunks.next(parse_options.parsing_mode)? {
@@ -91,17 +91,7 @@ where
 				else {
 					continue;
 				};
-				if let Some(existing_tag) = id3v2_tag.as_mut() {
-					log::warn!("Duplicate ID3v2 tag found, appending frames to previous tag");
-
-					// https://github.com/Serial-ATA/lofty-rs/issues/87
-					// Duplicate tags should have their frames appended to the previous
-					for frame in tag.frames {
-						existing_tag.insert(frame);
-					}
-					continue;
-				}
-				id3v2_tag = Some(tag);
+				id3v2_tags.add(tag);
 			},
 			_ => {},
 		}
@@ -119,6 +109,6 @@ where
 	Ok(WavFile {
 		properties,
 		riff_info_tag: (!riff_info.items.is_empty()).then_some(riff_info),
-		id3v2_tag,
+		id3v2_tag: id3v2_tags.finish(),
 	})
 }

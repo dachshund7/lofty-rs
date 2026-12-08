@@ -6,7 +6,14 @@ use crate::picture::{Picture, PictureType};
 use crate::util::iter::VecExtractIfExt;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Deref;
+
+// The frames that can only appear once in a tag, see `FrameList::insert`
+const ONE_PER_TAG: [&str; 11] = [
+	"MCDI", "ETCO", "MLLT", "SYTC", "RVRB", "PCNT", "RBUF", "POSS", "OWNE", "SEEK", "ASPI",
+];
 
 /// A list of ID3v2 [`Frame`]s that handles deduplication
 ///
@@ -239,10 +246,6 @@ impl<'a> FrameList<'a> {
 	/// ```
 	pub fn insert(&mut self, frame: Frame<'a>) -> Option<Frame<'a>> {
 		// Some frames can only appear once in a tag, handle them separately
-		const ONE_PER_TAG: [&str; 11] = [
-			"MCDI", "ETCO", "MLLT", "SYTC", "RVRB", "PCNT", "RBUF", "POSS", "OWNE", "SEEK", "ASPI",
-		];
-
 		if ONE_PER_TAG.contains(&frame.id_str()) {
 			let ret = self.remove(frame.id()).next();
 			self.push(frame);
@@ -513,5 +516,190 @@ impl<'a> IntoIterator for FrameList<'a> {
 impl<'a> From<FrameList<'a>> for Vec<Frame<'a>> {
 	fn from(list: FrameList<'a>) -> Self {
 		list.0.into_owned()
+	}
+}
+
+/// Builds a [`FrameList`] as [`FrameList::insert`] would, frame by frame, in
+/// time linear in the number of frames.
+///
+/// `FrameList::insert` searches the whole list for a frame equal to the new
+/// one, so inserting the frames of a tag one at a time takes time quadratic
+/// in their number. A crafted tag of a few megabytes of distinct frames then
+/// takes minutes to read. Here, the frames kept are indexed by their hash,
+/// which equal frames share, and a frame that is replaced leaves an empty
+/// slot, so that the others keep their order.
+pub(crate) struct FrameListBuilder<'a> {
+	slots: Vec<Option<Frame<'a>>>,
+	// The slots of the frames kept, by the hash of each. A bucket holds more
+	// than one only for frames that are distinct but hash the same
+	by_hash: HashMap<u64, Vec<usize>>,
+	// The slot of the frame kept for each ID of `ONE_PER_TAG`
+	one_per_tag: [Option<usize>; ONE_PER_TAG.len()],
+	hasher: RandomState,
+}
+
+impl<'a> FrameListBuilder<'a> {
+	pub(crate) fn new() -> Self {
+		Self {
+			slots: Vec::new(),
+			by_hash: HashMap::new(),
+			one_per_tag: [None; ONE_PER_TAG.len()],
+			hasher: RandomState::new(),
+		}
+	}
+
+	/// The frames of `list`, as inserting each of them in turn would keep
+	/// them
+	pub(crate) fn from_list(list: FrameList<'a>) -> Self {
+		let mut builder = Self::new();
+		for frame in list {
+			drop(builder.insert(frame));
+		}
+		builder
+	}
+
+	/// Inserts a frame, replacing the one that [`FrameList::insert`] would,
+	/// which is returned
+	pub(crate) fn insert(&mut self, frame: Frame<'a>) -> Option<Frame<'a>> {
+		let hash = self.hasher.hash_one(&frame);
+		let kind = one_per_tag_kind(&frame);
+		let replaced = match kind {
+			// Only ever one frame is kept for each of these IDs
+			Some(kind) => self.one_per_tag[kind].and_then(|slot| self.take(slot)),
+			// The first frame kept that is equal to the new one, as
+			// `FrameList::insert` searches the list from its start
+			None => self
+				.by_hash
+				.get(&hash)
+				.and_then(|bucket| {
+					bucket
+						.iter()
+						.copied()
+						.filter(|slot| self.slots[*slot].as_ref() == Some(&frame))
+						.min()
+				})
+				.and_then(|slot| self.take(slot)),
+		};
+
+		let slot = self.slots.len();
+		if let Some(kind) = kind {
+			self.one_per_tag[kind] = Some(slot);
+		}
+		self.by_hash.entry(hash).or_default().push(slot);
+		self.slots.push(Some(frame));
+		replaced
+	}
+
+	// Takes the frame out of a slot, and out of the indices
+	fn take(&mut self, slot: usize) -> Option<Frame<'a>> {
+		let frame = self.slots[slot].take()?;
+		let hash = self.hasher.hash_one(&frame);
+		if let Some(bucket) = self.by_hash.get_mut(&hash) {
+			bucket.retain(|kept| *kept != slot);
+			if bucket.is_empty() {
+				self.by_hash.remove(&hash);
+			}
+		}
+		if let Some(kind) = one_per_tag_kind(&frame)
+			&& self.one_per_tag[kind] == Some(slot)
+		{
+			self.one_per_tag[kind] = None;
+		}
+		Some(frame)
+	}
+
+	pub(crate) fn build(self) -> FrameList<'a> {
+		FrameList(Cow::Owned(self.slots.into_iter().flatten().collect()))
+	}
+}
+
+// Where the frame's ID is in `ONE_PER_TAG`, if it's there
+fn one_per_tag_kind(frame: &Frame<'_>) -> Option<usize> {
+	ONE_PER_TAG.iter().position(|id| *id == frame.id_str())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{FrameList, FrameListBuilder};
+	use crate::TextEncoding;
+	use crate::id3::v2::{BinaryFrame, ExtendedTextFrame, Frame, FrameId, TextInformationFrame};
+
+	use std::borrow::Cow;
+
+	// A frame of one of a few kinds and IDs, some of them in `ONE_PER_TAG`,
+	// with few distinct keys and a value that tells copies apart
+	fn frame(n: u32) -> Frame<'static> {
+		let value = format!("value {n}");
+		match n % 5 {
+			0 => Frame::Text(TextInformationFrame::new(
+				FrameId::Valid(Cow::Borrowed(
+					["TIT2", "TPE1", "TALB"][(n / 5 % 3) as usize],
+				)),
+				TextEncoding::UTF8,
+				value,
+			)),
+			1 => Frame::UserText(ExtendedTextFrame::new(
+				TextEncoding::UTF8,
+				format!("description {}", n / 5 % 4),
+				value,
+			)),
+			// Equal only with the same data
+			2 => Frame::Binary(BinaryFrame::new(
+				FrameId::Valid(Cow::Borrowed("XBIN")),
+				vec![(n / 5 % 6) as u8],
+			)),
+			// One per tag, whatever their data
+			3 => Frame::Binary(BinaryFrame::new(
+				FrameId::Valid(Cow::Borrowed(["PCNT", "MCDI"][(n / 5 % 2) as usize])),
+				value.into_bytes(),
+			)),
+			_ => Frame::UserText(ExtendedTextFrame::new(
+				TextEncoding::UTF8,
+				format!("unique {n}"),
+				value,
+			)),
+		}
+	}
+
+	// The frames' full contents, as `Frame`'s equality only compares keys
+	fn contents<'f, 'l: 'f>(frames: impl IntoIterator<Item = &'f Frame<'l>>) -> Vec<String> {
+		frames
+			.into_iter()
+			.map(|frame| format!("{frame:?}"))
+			.collect()
+	}
+
+	#[test_log::test]
+	fn builder_keeps_and_replaces_frames_as_insert_does() {
+		// A fixed pseudo-random order, so that keys come back at any distance
+		let mut state = 0x2545_F491_u32;
+		let order: Vec<u32> = (0..2000)
+			.map(|_| {
+				state ^= state << 13;
+				state ^= state >> 17;
+				state ^= state << 5;
+				state % 400
+			})
+			.collect();
+
+		let mut list = FrameList::new();
+		let mut builder = FrameListBuilder::new();
+		for n in order {
+			let by_list = list.insert(frame(n));
+			let by_builder = builder.insert(frame(n));
+			assert_eq!(contents(&by_list), contents(&by_builder), "frame {n}");
+		}
+		let built = builder.build();
+		assert_eq!(contents(list.iter()), contents(built.iter()));
+	}
+
+	#[test_log::test]
+	fn builder_from_list_keeps_the_list() {
+		let mut list = FrameList::new();
+		for n in (0..300).chain(0..100) {
+			let _ = list.insert(frame(n));
+		}
+		let rebuilt = FrameListBuilder::from_list(list.clone()).build();
+		assert_eq!(contents(list.iter()), contents(rebuilt.iter()));
 	}
 }

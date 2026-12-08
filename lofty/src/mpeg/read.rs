@@ -4,7 +4,7 @@ use crate::ape::tag::header::read_ape_header;
 use crate::config::{ParseOptions, ParsingMode};
 use crate::error::{FakeTagError, SizeMismatchError, TagParseError};
 use crate::id3::v2::header::Id3v2Header;
-use crate::id3::v2::read::parse_id3v2;
+use crate::id3::v2::read::{MergedTags, parse_id3v2};
 use crate::id3::{ID3FindResults, Lyrics3Tag, find_id3v1, find_lyrics3};
 use crate::io::SeekStreamLen;
 use crate::mpeg::error::MpegParseError;
@@ -23,6 +23,7 @@ where
 {
 	let mut file = MpegFile::default();
 
+	let mut id3v2_tags = MergedTags::default();
 	let mut first_frame_offset = 0;
 	let mut first_frame_header = None;
 
@@ -50,15 +51,11 @@ where
 				if parse_options.read_tags {
 					let id3v2 =
 						parse_id3v2(reader, header, parse_options).map_err(TagParseError::from)?;
-					if let Some(existing_tag) = &mut file.id3v2_tag {
-						// https://github.com/Serial-ATA/lofty-rs/issues/87
-						// Duplicate tags should have their frames appended to the previous
-						for frame in id3v2.frames {
-							existing_tag.insert(frame);
-						}
+					let duplicate = id3v2_tags.has_first();
+					id3v2_tags.add(id3v2);
+					if duplicate {
 						continue;
 					}
-					file.id3v2_tag = Some(id3v2);
 				} else {
 					reader.seek(SeekFrom::Current(i64::from(header.size)))?;
 				}
@@ -111,7 +108,7 @@ where
 					break;
 				};
 
-				if file.id3v2_tag.is_none()
+				if !id3v2_tags.has_first()
 					&& parse_options.parsing_mode != ParsingMode::Strict
 					&& _first_frame_offset > 0
 				{
@@ -128,17 +125,7 @@ where
 
 						let id3v2 = parse_id3v2(reader, header, parse_options)
 							.map_err(TagParseError::from)?;
-
-						if let Some(existing_tag) = &mut file.id3v2_tag {
-							// https://github.com/Serial-ATA/lofty-rs/issues/87
-							// Duplicate tags should have their frames appended to the previous
-							for frame in id3v2.frames {
-								existing_tag.insert(frame);
-							}
-							continue;
-						}
-
-						file.id3v2_tag = Some(id3v2);
+						id3v2_tags.add(id3v2);
 					}
 				}
 
@@ -148,6 +135,8 @@ where
 			},
 		}
 	}
+
+	file.id3v2_tag = id3v2_tags.finish();
 
 	#[allow(unused_variables)]
 	if let Some(ID3FindResults {

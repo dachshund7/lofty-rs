@@ -4,7 +4,7 @@ use crate::aac::error::AacParseError;
 use crate::config::{ParseOptions, ParsingMode};
 use crate::error::{SizeMismatchError, TagParseError};
 use crate::id3::v2::header::Id3v2Header;
-use crate::id3::v2::read::parse_id3v2;
+use crate::id3::v2::read::{MergedTags, parse_id3v2};
 use crate::id3::{ID3FindResults, find_id3v1};
 use crate::mpeg::header::{HeaderCmpResult, cmp_header, search_for_frame_sync};
 
@@ -24,6 +24,7 @@ where
 
 	let mut file = AacFile::default();
 
+	let mut id3v2_tags = MergedTags::default();
 	let mut first_frame_header = None;
 	let mut first_frame_end = 0;
 
@@ -59,17 +60,11 @@ where
 				if parse_options.read_tags {
 					let id3v2 =
 						parse_id3v2(reader, header, parse_options).map_err(TagParseError::from)?;
-					if let Some(existing_tag) = &mut file.id3v2_tag {
-						log::warn!("Duplicate ID3v2 tag found, appending frames to previous tag");
-
-						// https://github.com/Serial-ATA/lofty-rs/issues/87
-						// Duplicate tags should have their frames appended to the previous
-						for frame in id3v2.frames {
-							existing_tag.insert(frame);
-						}
+					let duplicate = id3v2_tags.has_first();
+					id3v2_tags.add(id3v2);
+					if duplicate {
 						continue;
 					}
-					file.id3v2_tag = Some(id3v2);
 				}
 
 				// Skip over the footer
@@ -107,6 +102,8 @@ where
 			},
 		}
 	}
+
+	file.id3v2_tag = id3v2_tags.finish();
 
 	#[allow(unused_variables)]
 	if let Some(ID3FindResults {
